@@ -634,11 +634,13 @@ public final class GitHubStatusScheduler: ObservableObject {
                     self.lastCommitStatuses[key] = commitStatuses
                     let ci = GitHubAPI.aggregate(workflowRuns: runs, commitStatuses: commitStatuses)
                     let failingNames = GitHubAPI.failingNames(in: runs, commitStatuses: commitStatuses)
+                    let failureURL = GitHubAPI.failureURL(runs: runs, commitStatuses: commitStatuses,
+                                                          remote: firstSpec.remote)
                     let notGreen = runs.filter { GitHubAPI.aggregate(workflowRuns: [$0]) != .success }
                     let notGreenStatuses = commitStatuses.filter { GitHubAPI.aggregate(workflowRuns: [], commitStatuses: [$0]) != .success }
                     for url in urlsForCI {
                         self.logCIChange(to: ci, runs: notGreen, statuses: notGreenStatuses, url: url, slug: slug, branch: branch)
-                        self.applyCI(ci, failingNames: failingNames, to: url, at: now)
+                        self.applyCI(ci, failingNames: failingNames, failureURL: failureURL, to: url, at: now)
                     }
                 }
             }
@@ -769,10 +771,11 @@ public final class GitHubStatusScheduler: ObservableObject {
         }
     }
 
-    private func applyCI(_ status: CIStatus, failingNames: [String], to url: URL, at when: Date) {
+    private func applyCI(_ status: CIStatus, failingNames: [String], failureURL: String?, to url: URL, at when: Date) {
         var current = statuses[url] ?? GitHubRepoStatus()
         current.ciStatus = status
         current.failingCheckNames = failingNames
+        current.ciFailureURL = failureURL
         current.fetchedAt = when
         statuses[url] = current
     }

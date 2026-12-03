@@ -1080,11 +1080,15 @@ struct RepoRow: View {
         openGitHubPage(forRepoAt: repo.url, path: githubComparePath(for: lag))
     }
 
-    /// Opens the GitHub Actions page for this repo, pre-filtered to the
-    /// current branch when one is known. The badge merges workflow runs
-    /// with commit statuses (not check-run apps); /actions shows the runs,
-    /// the only part of it that has a page of its own.
+    /// Opens what made the badge red — the failing run, or the commit
+    /// that carries a failing status, which the Actions page doesn't show.
+    /// Otherwise the Actions page, pre-filtered to the current branch.
     private func openCIPage() {
+        if let gh = displayableGitHubStatus, gh.ciStatus == .failure,
+           let string = gh.ciFailureURL, let url = URL(string: string) {
+            NSWorkspace.shared.open(url)
+            return
+        }
         guard let urlString = GitService.remoteURL(at: repo.url),
               let remote = GitHubRemoteParser.parse(urlString) else {
             return

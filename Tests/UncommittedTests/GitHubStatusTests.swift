@@ -333,8 +333,8 @@ enum GitHubStatusTests {
             """
             let statuses = try parse(json)
             try expectEqual(statuses, [
-                GitHubAPI.CommitStatus(context: "bin/ci", state: "FAILURE", targetUrl: "https://ci.example/1"),
-                GitHubAPI.CommitStatus(context: "lint", state: "SUCCESS", targetUrl: nil),
+                GitHubAPI.CommitStatus(context: "bin/ci", state: "FAILURE", targetUrl: "https://ci.example/1", commitOid: "abc"),
+                GitHubAPI.CommitStatus(context: "lint", state: "SUCCESS", targetUrl: nil, commitOid: "abc"),
             ])
             try expectEqual(statuses[0].logDescription, "bin/ci failure https://ci.example/1")
         }
@@ -395,6 +395,27 @@ enum GitHubStatusTests {
                 status("bin/ci", "FAILURE"),
             ]
             try expectEqual(GitHubAPI.failingNames(in: runs, commitStatuses: statuses), ["Tests", "bin/ci"])
+        }
+
+        test("failureURL/prefersRunThenStatusLinkThenCommit") {
+            let remote = GitHubRemote(owner: "o", repo: "r", originalURL: "git@github.com:o/r.git")
+            let failedRun = GitHubAPI.WorkflowRun(name: "Tests", status: "completed", conclusion: "failure",
+                                                  htmlUrl: "https://github.com/o/r/actions/runs/1")
+            let linked = GitHubAPI.CommitStatus(context: "bin/ci", state: "FAILURE", targetUrl: "https://ci.example/1")
+            let unlinked = GitHubAPI.CommitStatus(context: "bin/ci", state: "FAILURE", commitOid: "d483c99")
+            let pending = GitHubAPI.CommitStatus(context: "bin/ci", state: "PENDING", commitOid: "d483c99")
+            try expectEqual(GitHubAPI.failureURL(runs: [green, failedRun], commitStatuses: [linked], remote: remote),
+                            "https://github.com/o/r/actions/runs/1")
+            try expectEqual(GitHubAPI.failureURL(runs: [green], commitStatuses: [status("lint", "SUCCESS"), linked],
+                                                 remote: remote),
+                            "https://ci.example/1")
+            try expectEqual(GitHubAPI.failureURL(runs: [green], commitStatuses: [unlinked], remote: remote),
+                            "https://github.com/o/r/commit/d483c99")
+            try expectEqual(GitHubAPI.failureURL(runs: [green], commitStatuses: [pending], remote: remote), nil)
+            let fileLink = GitHubAPI.CommitStatus(context: "bin/ci", state: "FAILURE",
+                                                  targetUrl: "file:///tmp/x.command", commitOid: "d483c99")
+            try expectEqual(GitHubAPI.failureURL(runs: [green], commitStatuses: [fileLink], remote: remote),
+                            "https://github.com/o/r/commit/d483c99")
         }
 
         test("newestRuns/dropsWorkflowsMissingFromFresh") {

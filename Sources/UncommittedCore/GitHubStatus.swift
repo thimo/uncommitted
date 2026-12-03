@@ -380,6 +380,8 @@ public struct GitHubRepoStatus: Equatable, Codable {
     /// user knows *which* check broke (e.g. "lint" vs. "bin/ci"), since
     /// GitHub's Actions tab doesn't show commit statuses.
     public var failingCheckNames: [String]
+    /// What the red CI badge opens; see `GitHubAPI.failureURL`.
+    public var ciFailureURL: String?
     public var ciTargetSHA: String?
     public var fetchedAt: Date
     /// `owner/repo` this status was fetched for. Lets the scheduler tell
@@ -439,6 +441,7 @@ public struct GitHubRepoStatus: Equatable, Codable {
         issues: [IssueSummary] = [],
         ciStatus: CIStatus = .none,
         failingCheckNames: [String] = [],
+        ciFailureURL: String? = nil,
         ciTargetSHA: String? = nil,
         fetchedAt: Date = Date(),
         slug: String? = nil,
@@ -451,6 +454,7 @@ public struct GitHubRepoStatus: Equatable, Codable {
         self.issues = issues
         self.ciStatus = ciStatus
         self.failingCheckNames = failingCheckNames
+        self.ciFailureURL = ciFailureURL
         self.ciTargetSHA = ciTargetSHA
         self.fetchedAt = fetchedAt
         self.slug = slug
@@ -466,7 +470,7 @@ public struct GitHubRepoStatus: Equatable, Codable {
     // `prCount: {humans, bots}` key; old cache files simply lose their
     // stale PR data for one refresh cycle instead of failing to decode.
     enum CodingKeys: String, CodingKey {
-        case prs, issues, ciStatus, failingCheckNames, ciTargetSHA, fetchedAt, slug
+        case prs, issues, ciStatus, failingCheckNames, ciFailureURL, ciTargetSHA, fetchedAt, slug
         case openIssueCount, unclaimedIssueCount, exactIgnoredIssues, deploymentLag
     }
 
@@ -476,6 +480,7 @@ public struct GitHubRepoStatus: Equatable, Codable {
         self.issues = try c.decodeIfPresent([IssueSummary].self, forKey: .issues) ?? []
         self.ciStatus = try c.decodeIfPresent(CIStatus.self, forKey: .ciStatus) ?? .none
         self.failingCheckNames = try c.decodeIfPresent([String].self, forKey: .failingCheckNames) ?? []
+        self.ciFailureURL = try c.decodeIfPresent(String.self, forKey: .ciFailureURL)
         self.ciTargetSHA = try c.decodeIfPresent(String.self, forKey: .ciTargetSHA)
         self.fetchedAt = try c.decodeIfPresent(Date.self, forKey: .fetchedAt) ?? Date()
         self.slug = try c.decodeIfPresent(String.self, forKey: .slug)
@@ -1459,11 +1464,14 @@ public enum GitHubAPI {
         public let context: String
         public let state: String
         public let targetUrl: String?
+        /// SHA of the commit the status sits on: the branch head when fetched.
+        public let commitOid: String?
 
-        public init(context: String, state: String, targetUrl: String? = nil) {
+        public init(context: String, state: String, targetUrl: String? = nil, commitOid: String? = nil) {
             self.context = context
             self.state = state
             self.targetUrl = targetUrl
+            self.commitOid = commitOid
         }
 
         /// "bin/ci failure https://…" — one status, for the log.
@@ -1485,6 +1493,7 @@ public enum GitHubAPI {
             public let target: Target?
         }
         public struct Target: Decodable {
+            public let oid: String?
             public let status: Status?
         }
         public struct Status: Decodable {
@@ -1500,8 +1509,11 @@ public enum GitHubAPI {
     /// Flattens the GraphQL answer; a missing ref or a commit without
     /// statuses yields an empty list.
     public static func commitStatuses(from response: CommitStatusesResponse) -> [CommitStatus] {
-        let contexts = response.data.repository?.ref?.target?.status?.contexts ?? []
-        return contexts.map { CommitStatus(context: $0.context, state: $0.state, targetUrl: $0.targetUrl) }
+        let target = response.data.repository?.ref?.target
+        let contexts = target?.status?.contexts ?? []
+        return contexts.map {
+            CommitStatus(context: $0.context, state: $0.state, targetUrl: $0.targetUrl, commitOid: target?.oid)
+        }
     }
 
     // GraphQL rather than REST: the REST statuses endpoint errors on a
@@ -1562,6 +1574,33 @@ public enum GitHubAPI {
             ordered.append(status.context)
         }
         return ordered
+    }
+
+    /// Where a click on the red CI badge should land: the first failing
+    /// run's page, else a failing status's own link, else the commit it
+    /// sits on — the only github.com page that shows commit statuses (the
+    /// Actions page lists runs only). Nil when nothing fails or links.
+    public static func failureURL(runs: [WorkflowRun], commitStatuses: [CommitStatus],
+                                  remote: GitHubRemote) -> String? {
+        for run in runs where run.status == "completed" {
+            switch run.conclusion {
+            case "success", "neutral", "skipped", "stale", "cancelled", nil:
+                continue
+            default:
+                if let url = run.htmlUrl, isWebURL(url) { return url }
+            }
+        }
+        // A status link is whatever the poster wrote: only a web page
+        // may be opened, never a file:// or app-scheme URL.
+        let failing = commitStatuses.filter { bucket($0) == .failure }
+        if let url = failing.lazy.compactMap(\.targetUrl).first(where: isWebURL) { return url }
+        guard let oid = failing.lazy.compactMap(\.commitOid).first else { return nil }
+        return "https://github.com/\(remote.owner)/\(remote.repo)/commit/\(oid)"
+    }
+
+    private static func isWebURL(_ string: String) -> Bool {
+        guard let scheme = URL(string: string)?.scheme?.lowercased() else { return false }
+        return scheme == "https" || scheme == "http"
     }
 
     /// Maps workflow runs plus commit statuses to a single `CIStatus`.
