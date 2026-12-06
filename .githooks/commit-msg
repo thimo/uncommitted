@@ -1,0 +1,10 @@
+#!/bin/sh
+# Refuse a commit message that carries a Claude attribution line.
+# Active once core.hooksPath points here; .claude/settings.json sets that.
+if grep -v '^#' "$1" | grep -qiE \
+    '^co-authored-by:.*(claude|anthropic)|^claude-session:|generated with.*claude'; then
+    echo "commit refused: the message carries a Claude attribution line." >&2
+    echo "Remove the Co-Authored-By / Claude-Session / Generated-with line and commit again." >&2
+    exit 1
+fi
+exit 0
