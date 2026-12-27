@@ -72,16 +72,27 @@ Two deliberate choices:
 A new method on `GitService`:
 
 ```swift
-static func fetch(at url: URL) -> ExecuteResult
+static func fetch(at url: URL, remotes: [String], isCancelled: () -> Bool) -> ActionResult?
 ```
 
-Implementation: `git fetch --quiet --no-tags --prune origin`, going
+Implementation: `git fetch --quiet --no-tags --prune <remote>`, going
 through the existing pipe-drain + SIGKILL plumbing in
 `GitService.execute`. After a successful fetch, the existing per-repo
 status refresh runs immediately so the unpulled count updates without
 waiting for the next status tick.
 
-If the repo has multiple remotes, v1 fetches `origin` only.
+`GitService.fetchRemotes(at:)` selects the remotes on every fetch:
+
+- the remotes that local branches track, each once;
+- `origin` when it exists;
+- when neither applies, the only remote there is.
+
+All selected remotes are tried. The fetch counts as failed when one of
+them fails.
+
+A remote whose fetch writes to local branches is never fetched, for
+example one added with `git remote add --mirror=fetch`. With `--prune`
+such a fetch overwrites and deletes local branches.
 
 ## Failure handling
 
@@ -122,9 +133,10 @@ Layered, so healthy repos stay quiet but real problems surface:
 
 ## Repos with no remote
 
-`git remote` returns empty → mark `noRemote = true` on the repo, skip
-forever, no UI indicator. Re-checked once per app launch (cheap), so
-adding a remote later picks up automatically.
+`fetchRemotes(at:)` returns empty → mark `noRemote = true` on the repo,
+skip it, no UI indicator. This covers a repo without remotes, and one
+with several remotes where none is `origin` or tracked by a branch.
+Re-checked once per app launch, and as soon as a branch tracks a remote.
 
 ## Manual fetch
 
@@ -171,6 +183,7 @@ not global.
   kills it, the failure counter ticks up.
 - No user-configurable cadence.
 - No "fetch immediately on app launch" — auto-fetch is timer-driven only.
-- No fetching of non-`origin` remotes.
+- No fetching of remotes that no local branch tracks, except `origin`
+  and a repo's only remote.
 - No diagnostic log or settings panel listing failing repos. (Hover
   detail and the row glyph are the only failure surface.)

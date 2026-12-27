@@ -26,7 +26,7 @@ enum GitConcurrencyTests {
                 var pullResult: GitService.ActionResult?
                 let group = DispatchGroup()
                 queue.async(group: group) {
-                    _ = GitService.fetch(at: clone)
+                    _ = GitService.fetch(at: clone, remotes: ["origin"])
                 }
                 queue.async(group: group) {
                     pullResult = GitService.pull(at: clone, strategy: .rebase)
@@ -70,6 +70,108 @@ enum GitConcurrencyTests {
             try expectNil(GitService.commitCount(from: "main", to: "origin/main", at: repo))
             // Never read as an option, even though `--all..main` would fail anyway.
             try expectNil(GitService.commitCount(from: "--all", to: "main", at: repo))
+        }
+
+        test("GitService/fetchRemotes_picksTheRemotesTheCountsDependOn") {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("uncommitted-remotes-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let server = root.appendingPathComponent("server")
+            let repo = root.appendingPathComponent("repo")
+            try makeUpstream(at: server)
+            try makeUpstream(at: repo)
+            try expectEqual(GitService.fetchRemotes(at: repo), [])
+
+            // The only remote counts, also when no branch tracks it.
+            try run(["remote", "add", "fork", server.path], at: repo)
+            try expectEqual(GitService.fetchRemotes(at: repo), ["fork"])
+
+            // Two remotes and no tracking branch: nothing depends on them.
+            try run(["remote", "add", "upstream", server.path], at: repo)
+            try expectEqual(GitService.fetchRemotes(at: repo), [])
+
+            // A tracked remote is listed once, however many branches track
+            // it. A branch that tracks a local branch adds nothing.
+            try run(["fetch", "--quiet", "upstream"], at: repo)
+            try run(["branch", "--quiet", "--track", "one", "upstream/main"], at: repo)
+            try run(["branch", "--quiet", "--track", "two", "upstream/main"], at: repo)
+            try run(["branch", "--quiet", "--track", "three", "main"], at: repo)
+            try expectEqual(GitService.fetchRemotes(at: repo), ["upstream"])
+
+            // `origin` is always included when it exists.
+            try run(["remote", "add", "origin", server.path], at: repo)
+            try expectEqual(GitService.fetchRemotes(at: repo), ["origin", "upstream"])
+        }
+
+        test("GitService/fetch_withoutOrigin_updatesCountsAndReportsAnyFailure") {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("uncommitted-remotes-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let server = root.appendingPathComponent("server")
+            let clone = root.appendingPathComponent("clone")
+            try makeUpstream(at: server)
+            try run(["clone", "--quiet", server.path, clone.path], at: root)
+            try run(["remote", "rename", "origin", "fork"], at: clone)
+
+            try commit(at: server)
+            let remotes = GitService.fetchRemotes(at: clone)
+            try expectEqual(remotes, ["fork"])
+            try expect(GitService.fetch(at: clone, remotes: remotes)?.success == true, "fetch from fork failed")
+            try expectEqual(GitService.status(at: clone)?.behind, 1)
+
+            // One broken remote fails the fetch, but the other is still fetched.
+            try commit(at: server)
+            try run(["remote", "add", "broken", root.appendingPathComponent("missing").path], at: clone)
+            let result = GitService.fetch(at: clone, remotes: ["broken", "fork"])
+            try expect(result?.success == false, "a failing remote must fail the fetch")
+            try expectEqual(GitService.status(at: clone)?.behind, 2)
+        }
+
+        test("GitService/fetch_cancelled_skipsTheRemainingRemotes") {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("uncommitted-remotes-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let server = root.appendingPathComponent("server")
+            let clone = root.appendingPathComponent("clone")
+            try makeUpstream(at: server)
+            try run(["clone", "--quiet", server.path, clone.path], at: root)
+            try commit(at: server)
+            let result = GitService.fetch(at: clone, remotes: ["origin"], isCancelled: { true })
+            try expect(result == nil, "a cancelled fetch has no result")
+            try expectEqual(GitService.status(at: clone)?.behind, 0)
+        }
+
+        test("GitService/fetchRemotes_skipsRemotesThatWriteLocalBranches") {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("uncommitted-remotes-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let server = root.appendingPathComponent("server")
+            let repo = root.appendingPathComponent("repo")
+            try makeUpstream(at: server)
+            try makeUpstream(at: repo)
+            try run(["remote", "add", "--mirror=fetch", "my.mirror", server.path], at: repo)
+            try expectEqual(GitService.fetchRemotes(at: repo), [])
+
+            try run(["remote", "add", "origin", server.path], at: repo)
+            try expectEqual(GitService.fetchRemotes(at: repo), ["origin"])
+            try run(["config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"], at: repo)
+            try expectEqual(GitService.fetchRemotes(at: repo), [])
+        }
+
+        test("FetchScheduler/noRemote_isCheckedAgainWhenABranchTracksARemote") {
+            func known(_ checked: Bool, _ upstream: String?) -> Bool {
+                FetchScheduler.isKnownWithoutRemote(
+                    state: FetchState(noRemote: true),
+                    checkedThisLaunch: checked,
+                    branches: upstream.map {
+                        [BranchStatus(name: "work", upstream: $0, ahead: 0, behind: 0, isCurrent: true)]
+                    } ?? []
+                )
+            }
+            try expectEqual(known(true, nil), true)
+            try expectEqual(known(false, nil), false)
+            try expectEqual(known(true, "main"), true)
+            try expectEqual(known(true, "fork/main"), false)
         }
     }
 

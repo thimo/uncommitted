@@ -418,12 +418,33 @@ public enum GitService {
         action(["branch", "-D", name], at: url)
     }
 
-    /// Background fetch from `origin`. `--quiet --no-tags --prune` keeps
-    /// chatter low and removes server-side gone branches. Used by the
-    /// `FetchScheduler`; goes through the same execute() pipeline as
-    /// push/pull so SIGKILL-on-timeout still applies for stuck ssh helpers.
-    public static func fetch(at url: URL) -> ActionResult {
-        remoteAction(Self.lowSpeedGuard + ["fetch", "--quiet", "--no-tags", "--prune", "origin"], at: url)
+    /// Background fetch from the given remotes (see `fetchRemotes(at:)`).
+    /// `--quiet --no-tags --prune` keeps chatter low and removes server-side
+    /// gone branches. Used by the `FetchScheduler`; goes through the same
+    /// execute() pipeline as push/pull so SIGKILL-on-timeout still applies
+    /// for stuck ssh helpers.
+    ///
+    /// Every remote is tried, also after an earlier one failed. The result
+    /// is a failure when any of them failed. A failure of the repository
+    /// itself is reported before an unreachable network, because only the
+    /// first kind counts towards the back-off.
+    ///
+    /// `isCancelled` is checked before each remote, so a push or pull waits
+    /// for one remote at most. Returns nil when it stopped the fetch.
+    public static func fetch(
+        at url: URL,
+        remotes: [String],
+        isCancelled: () -> Bool = { false }
+    ) -> ActionResult? {
+        var failures: [ActionResult] = []
+        for remote in remotes {
+            if isCancelled() { return nil }
+            let result = remoteAction(Self.lowSpeedGuard + ["fetch", "--quiet", "--no-tags", "--prune", remote], at: url)
+            if !result.success { failures.append(result) }
+        }
+        return failures.first { $0.kind != .networkUnreachable }
+            ?? failures.first
+            ?? ActionResult(success: true, errorOutput: nil)
     }
 
     /// Returns the URL configured for the named remote (default: `origin`),
@@ -440,19 +461,65 @@ public enum GitService {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    /// Returns true if the repo has at least one remote configured. Used
-    /// by the FetchScheduler to skip local-only repos forever (re-checked
-    /// once per app launch). Empty stdout from `git remote` ⇒ no remotes.
-    public static func hasRemote(at url: URL) -> Bool {
+    /// The remotes the ahead/behind counts depend on: every remote a local
+    /// branch tracks, plus `origin` when it exists. When neither applies,
+    /// the only remote there is. Empty means there is nothing to fetch, and
+    /// the FetchScheduler then treats the repo as one without a remote.
+    ///
+    /// A remote whose fetch writes to local branches is never included.
+    public static func fetchRemotes(at url: URL) -> [String] {
         let result = execute(["remote"], at: url)
         guard result.exitStatus == 0,
               let output = String(data: result.stdout, encoding: .utf8) else {
-            // On error, assume yes — we'd rather attempt a fetch and let
-            // it fail than silently disable a real repo because a single
-            // `git remote` invocation hiccupped.
-            return true
+            // On error, assume `origin` — we'd rather attempt a fetch and
+            // let it fail than silently disable a real repo because a
+            // single `git remote` invocation hiccupped.
+            return ["origin"]
         }
-        return !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let names = output.split(separator: "\n").map(String.init)
+        guard !names.isEmpty, let unsafe = remotesWritingLocalBranches(at: url) else { return [] }
+        let configured = names.filter { !unsafe.contains($0) }
+
+        let refs = execute(["for-each-ref", "--format=%(upstream:remotename)", "refs/heads"], at: url)
+        // Without the list of tracked remotes, fetching all of them is
+        // better than reporting that there is none.
+        guard refs.exitStatus == 0 else { return configured }
+        let tracked = Set((String(data: refs.stdout, encoding: .utf8) ?? "")
+            .split(separator: "\n").map(String.init))
+        // Selecting from the configured remotes also drops ".", which git
+        // reports for a branch that tracks another local branch.
+        let selected = configured.filter { $0 == "origin" || tracked.contains($0) }
+        if selected.isEmpty && names.count == 1 { return configured }
+        return selected
+    }
+
+    /// Remotes whose fetch refspec stores refs in `refs/heads/`, such as one
+    /// added with `git remote add --mirror=fetch`. Fetching those with
+    /// `--prune` overwrites and deletes local branches. nil when the
+    /// configuration can't be read.
+    private static func remotesWritingLocalBranches(at url: URL) -> Set<String>? {
+        let result = execute(["config", "-z", "--get-regexp", "^remote\\..*\\.fetch$"], at: url)
+        // Exit status 1 means that no remote has a fetch refspec.
+        if result.exitStatus == 1 { return [] }
+        guard result.exitStatus == 0,
+              let output = String(data: result.stdout, encoding: .utf8) else { return nil }
+        var remotes: Set<String> = []
+        for entry in output.split(separator: "\0") {
+            // `remote.<name>.fetch<LF><refspec>`
+            guard let newline = entry.firstIndex(of: "\n") else { continue }
+            let name = entry[..<newline].dropFirst("remote.".count).dropLast(".fetch".count)
+            let refspec = entry[entry.index(after: newline)...]
+            guard let colon = refspec.firstIndex(of: ":") else { continue }
+            let destination = refspec[refspec.index(after: colon)...].prefix { $0 != "*" }
+            guard !destination.isEmpty else { continue }
+            // A destination without `refs/` is a local branch name.
+            if !destination.hasPrefix("refs/")
+                || destination.hasPrefix("refs/heads/")
+                || "refs/heads/".hasPrefix(destination) {
+                remotes.insert(String(name))
+            }
+        }
+        return remotes
     }
 
     // MARK: - Shared process runner

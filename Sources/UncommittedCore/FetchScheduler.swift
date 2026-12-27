@@ -55,7 +55,7 @@ public final class FetchScheduler: ObservableObject {
     /// thread completion blocks, so disabling the toggle while fetches
     /// are running can't write stale state into FetchStateStore.
     private var stopped: Bool = true
-    /// URLs whose `hasRemote` has been verified during this app run.
+    /// URLs whose remotes have been verified during this app run.
     /// Spec says noRemote is re-checked once per launch — we use a
     /// per-launch Set so the check fires exactly once per repo per
     /// launch rather than being tied to whether `lastAttemptAt` is nil
@@ -167,7 +167,7 @@ public final class FetchScheduler: ObservableObject {
     private func tick() {
         let now = Date()
         let candidates = repoStore.repos.filter { repo in
-            let state = fetchStateStore.state(for: repo.url)
+            let state = effectiveState(for: repo)
             if state.noRemote { return false }
             if Self.isDisabled(state) { return false }
             return shouldFetch(repo: repo, state: state, now: now)
@@ -178,6 +178,30 @@ public final class FetchScheduler: ObservableObject {
         for repo in candidates {
             enqueueFetch(repo: repo, manual: false)
         }
+    }
+
+    /// The stored state, with `noRemote` cleared when it has to be checked
+    /// again.
+    private func effectiveState(for repo: Repo) -> FetchState {
+        var state = fetchStateStore.state(for: repo.url)
+        state.noRemote = Self.isKnownWithoutRemote(
+            state: state,
+            checkedThisLaunch: remoteCheckedThisLaunch.contains(repo.url.standardizedFileURL.path),
+            branches: repo.status?.branches ?? []
+        )
+        return state
+    }
+
+    /// Whether a stored `noRemote` still holds. It is checked again once per
+    /// launch, and as soon as a branch tracks a remote. Public for the test
+    /// runner.
+    public static func isKnownWithoutRemote(
+        state: FetchState,
+        checkedThisLaunch: Bool,
+        branches: [BranchStatus]
+    ) -> Bool {
+        // An upstream without a remote branch part is another local branch.
+        state.noRemote && checkedThisLaunch && !branches.contains { !$0.remoteBranch.isEmpty }
     }
 
     /// True if this repo is overdue based on its tier (active vs idle)
@@ -302,7 +326,7 @@ public final class FetchScheduler: ObservableObject {
         guard !stopped else { return }
         let now = Date()
         for repo in repos where Self.shouldEagerFetch(
-            state: fetchStateStore.state(for: repo.url), now: now
+            state: effectiveState(for: repo), now: now
         ) {
             enqueueFetch(repo: repo, manual: false)
         }
@@ -339,7 +363,8 @@ public final class FetchScheduler: ObservableObject {
         let shouldVerifyRemote = !remoteCheckedThisLaunch.contains(key)
         // Capture state we need on the main thread so the background
         // block doesn't race on main-thread-only properties.
-        let cachedNoRemote = fetchStateStore.state(for: url).noRemote
+        let storedNoRemote = fetchStateStore.state(for: url).noRemote
+        let knownWithoutRemote = effectiveState(for: repo).noRemote
         let isStopped = stopped
         // Bump the in-flight counter immediately on the main thread so
         // the header spinner fires as soon as the user kicks off work —
@@ -368,28 +393,29 @@ public final class FetchScheduler: ObservableObject {
             guard let self, let operation, !operation.isCancelled else { return }
             if isStopped && !manual { return }
 
-            // Skip silently if we already know this repo has no remote
-            // — but only once per launch. `remoteCheckedThisLaunch` is
-            // populated below as soon as a verification finishes, so we
-            // don't repeatedly hit `git remote` for the same repo.
-            if cachedNoRemote && !shouldVerifyRemote && !manual { return }
+            // Skip silently if we already know this repo has no remote.
+            if knownWithoutRemote && !manual { return }
 
-            // First check this launch (or a manual fetch) — verify the
-            // remote configuration. If absent, mark noRemote and bail
-            // without counting it as a failure. This makes manual
-            // fetches on local-only repos quiet instead of surfacing
-            // the orange row glyph.
-            if shouldVerifyRemote || manual {
-                let hasRemote = GitService.hasRemote(at: url)
+            // Resolved on every fetch, because the remotes that local
+            // branches track change while the app runs. Without any, mark
+            // noRemote and bail without counting it as a failure. This
+            // makes manual fetches on local-only repos quiet instead of
+            // surfacing the orange row glyph.
+            let remotes = GitService.fetchRemotes(at: url)
+            if shouldVerifyRemote || manual || storedNoRemote != remotes.isEmpty {
                 DispatchQueue.main.async {
                     self.remoteCheckedThisLaunch.insert(key)
-                    self.fetchStateStore.update(url) { $0.noRemote = !hasRemote }
+                    self.fetchStateStore.update(url) { $0.noRemote = remotes.isEmpty }
                 }
-                if !hasRemote { return }
             }
+            if remotes.isEmpty { return }
 
             if operation.isCancelled || (isStopped && !manual) { return }
-            let result = GitService.fetch(at: url)
+            guard let result = GitService.fetch(
+                at: url,
+                remotes: remotes,
+                isCancelled: { operation.isCancelled }
+            ) else { return }
             let now = Date()
 
             DispatchQueue.main.async {

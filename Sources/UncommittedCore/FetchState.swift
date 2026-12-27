@@ -15,8 +15,9 @@ public struct FetchState: Codable, Equatable {
     /// refresh or per-row "Fetch from remote"). Lowers the row glyph
     /// threshold to 1 so manual failures surface immediately.
     public var lastAttemptWasManual: Bool
-    /// True if `git remote` returned empty for this repo. The scheduler
-    /// skips these forever; re-checked once per app launch.
+    /// True if there is no remote to fetch for this repo (see
+    /// `GitService.fetchRemotes`). The scheduler skips these; re-checked
+    /// once per app launch.
     public var noRemote: Bool
 
     public init(
