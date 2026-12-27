@@ -2127,6 +2127,11 @@ private func githubComparePath(for lag: DeploymentLag) -> String {
     return "compare/\(lag.deployedSHA)...\(branch)"
 }
 
+/// "2 other branches have commits to pull".
+private func otherBranchesText(_ count: Int, verb: String) -> String {
+    "\(count) other \(count == 1 ? "branch has" : "branches have") commits to \(verb)"
+}
+
 struct StatusBadges: View {
     let status: RepoStatus
     let githubStatus: GitHubRepoStatus?
@@ -2233,15 +2238,18 @@ struct StatusBadges: View {
             // "Other branches" section owns the per-branch pull/push (it knows
             // which branch). This badge just gets the repo to surface and
             // nudges you to look. `.secondary` keeps it visually subordinate
-            // to the loud current-branch pills. Counts sum commits across the
-            // actionable other branches, matching the ↑/↓ commit semantics.
-            let otherPull = status.pullableOtherBranches.reduce(0) { $0 + $1.behind }
-            let otherPush = status.pushableOtherBranches.reduce(0) { $0 + $1.ahead }
+            // to the loud current-branch pills. Counts branches, not commits:
+            // next to a branch without an upstream, a sum of commits reads as
+            // that branch's own. The panel shows the commits per branch.
+            let otherPull = status.pullableOtherBranches.count
+            let otherPush = status.pushableOtherBranches.count
             if otherPull > 0 {
                 ReadOnlyBadge(glyph: "↓", count: otherPull, color: .secondary)
+                    .help(otherBranchesText(otherPull, verb: "pull"))
             }
             if otherPush > 0 {
                 ReadOnlyBadge(glyph: "↑", count: otherPush, color: .secondary)
+                    .help(otherBranchesText(otherPush, verb: "push"))
             }
         }
     }
